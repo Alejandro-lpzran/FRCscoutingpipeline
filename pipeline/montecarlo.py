@@ -4,7 +4,6 @@ import numpy as np
 import random
 import requests
 import os
-from math import ceil
 from dotenv import load_dotenv
 from pipeline.paths import PROCESSED_DIR
 
@@ -19,27 +18,27 @@ session.headers.update(headers)
 EVENT_KEY = "2026nyn2"
 TOTAL_REGIONALS = 1000
 
-# Load OPR data
+# Match RP from the 2026 manual. Every played qual checks out: wins earn 3 plus bonus RPs, losses 0 plus bonus RPs.
+WIN_RP = 3
+TIE_RP = 1
+
+# Load OPR data. OPR is already in points per match, so it is used as is.
 df = pd.read_csv(PROCESSED_DIR / "opr_tba_gotham.csv", index_col=0)
 df.index.name = "team_key"
 df = df.reset_index()
 df = df.rename(columns={"team_key": "team", "oprs": "opr", "dprs": "dpr", "ccwms": "ccwm"})
-scale_factor = 364 / df["opr"].max()
-df["opr"] = df["opr"] * scale_factor
 teams = df["team"].tolist()
 stats = df.set_index("team").to_dict("index")
 
-def get_rp_rates(event_key):
-    """
-    Pulls completed qual matches and calculates how often each RP
-    was achieved. Falls back to defaults if no matches are completed.
-    """
+
+def get_completed_quals(event_key):
+    """Pulls the qual matches that have been played and have a score breakdown. Empty list on a TBA error."""
     print(f"Fetching match data for {event_key}...")
     matches = session.get(f"{baseurl}/event/{event_key}/matches").json()
 
     if isinstance(matches, (str, dict)):
         print("TBA error response:", matches)
-        return _fallback_rp_rates()
+        return []
 
     completed = [
         m for m in matches
@@ -47,9 +46,40 @@ def get_rp_rates(event_key):
         and m.get("comp_level") == "qm"
         and m.get("score_breakdown")
     ]
-
     print(f"Completed qual matches with breakdown: {len(completed)}")
+    return completed
 
+
+def estimate_noise(completed):
+    """
+    How far real alliance scores land from the OPR prediction, as one standard deviation in points.
+    For every played alliance: actual score minus the sum of its three OPRs. The spread of those
+    residuals is the noise. With no played matches, falls back to TBA's per-team score variances.
+    """
+    residuals = [
+        m["alliances"][color]["score"] - sum(stats[t]["opr"] for t in m["alliances"][color]["team_keys"])
+        for m in completed
+        for color in ["red", "blue"]
+        if all(t in stats for t in m["alliances"][color]["team_keys"])
+    ]
+    if len(residuals) >= 2:
+        noise = float(np.std(residuals, ddof=1))
+        print(f"Score noise from {len(residuals)} alliance scores: {noise:.1f} points")
+        return noise
+
+    # Sum of three teams' variances is the alliance variance. Use a typical team's.
+    preds = pd.read_csv(PROCESSED_DIR / "stats_prediction_tba_gotham.csv")
+    team_var = preds[(preds["level"] == "qual") & (preds["stat"] == "score")]["var"].median()
+    noise = float(np.sqrt(3 * team_var))
+    print(f"No played matches -- score noise from TBA stat predictions: {noise:.1f} points")
+    return noise
+
+
+def get_rp_rates(completed):
+    """
+    Calculates how often each bonus RP was achieved in completed qual matches.
+    Falls back to defaults if no matches are completed.
+    """
     if not completed:
         print("No completed matches yet -- using fallback RP rates")
         return _fallback_rp_rates()
@@ -121,23 +151,24 @@ def get_real_rp_per_team(event_key):
     }
 
 
-def matchsim(red_alliance, blue_alliance, rp_rates):
+def matchsim(red_alliance, blue_alliance, rp_rates, noise):
     """Simulate a single match and return RP for each alliance."""
     red_rp = blue_rp = 0
 
     red_raw  = sum(stats[t]["opr"] for t in red_alliance)
     blue_raw = sum(stats[t]["opr"] for t in blue_alliance)
 
-    red_final  = np.random.normal(red_raw,  12)
-    blue_final = np.random.normal(blue_raw, 12)
+    # Real scores are whole points, so a tie means exactly equal scores
+    red_final  = round(np.random.normal(red_raw,  noise))
+    blue_final = round(np.random.normal(blue_raw, noise))
 
-    if red_final > blue_final + 2:
-        red_rp += 2
-    elif blue_final > red_final + 2:
-        blue_rp += 2
+    if red_final > blue_final:
+        red_rp += WIN_RP
+    elif blue_final > red_final:
+        blue_rp += WIN_RP
     else:
-        red_rp += 1
-        blue_rp += 1
+        red_rp += TIE_RP
+        blue_rp += TIE_RP
 
     avg_opr = sum(s["opr"] for s in stats.values()) / len(stats)
 
@@ -151,7 +182,7 @@ def matchsim(red_alliance, blue_alliance, rp_rates):
     return red_rp, blue_rp
 
 
-def simulate_regional(rp_rates):
+def simulate_regional(rp_rates, noise):
     rankings = {team: 0 for team in teams}
     matches_played = {team: 0 for team in teams}
     target_matches = 10
@@ -163,30 +194,29 @@ def simulate_regional(rp_rates):
         match_pool = random.sample(eligible, 6)
         red, blue = match_pool[:3], match_pool[3:]
 
-        red_rp = blue_rp = 0
-        for _ in range(10):
-            r, b = matchsim(red, blue, rp_rates)
-            red_rp += r
-            blue_rp += b
+        # One draw per match. Averaging over the 1000 regionals is what smooths out the luck.
+        red_rp, blue_rp = matchsim(red, blue, rp_rates, noise)
 
         for t in red:
-            rankings[t] += ceil(red_rp / 10)
+            rankings[t] += red_rp
             matches_played[t] += 1
         for t in blue:
-            rankings[t] += ceil(blue_rp / 10)
+            rankings[t] += blue_rp
             matches_played[t] += 1
 
     return pd.DataFrame(list(rankings.items()), columns=["team", "total_rp"])
 
 
 if __name__ == "__main__":
-    rp_rates = get_rp_rates(EVENT_KEY)
+    completed = get_completed_quals(EVENT_KEY)
+    rp_rates = get_rp_rates(completed)
+    noise = estimate_noise(completed)
 
     print(f"\nRunning {TOTAL_REGIONALS} simulated regionals...")
-    results = simulate_regional(rp_rates)
+    results = simulate_regional(rp_rates, noise)
 
     for i in range(TOTAL_REGIONALS - 1):
-        rN = simulate_regional(rp_rates)
+        rN = simulate_regional(rp_rates, noise)
         results["total_rp"] += rN["total_rp"]
 
     # Keep decimals. Rounding to whole RP creates ties that get ranked arbitrarily.

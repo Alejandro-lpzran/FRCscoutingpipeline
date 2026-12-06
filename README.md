@@ -16,6 +16,8 @@ Pulls live match and team data from The Blue Alliance API, runs a Monte Carlo to
 
 **analysts.py** — Runs each team through Gemini, then GPT-4o, using a structured analyst prompt. Produces prose scouting reports + structured JSON output covering tier rating, cycle profile, alliance role, RP contributions, strengths, weaknesses, and match strategy.
 
+**season_data.py** — Builds the training table for the match-outcome model: every official qualification match from 2022-2026, with each team's pre-match Statbotics EPA, EPA trend, matches played, and RP per match at that event. Features use only earlier matches and are z-scored within each season. Raw API responses are cached in data/raw/cache/. Outputs data/processed/season_matches.parquet.
+
 ## Sample Output
 
 ![Sample scouting report for Team 358](sample_output.png)
@@ -51,6 +53,7 @@ Run from the repo root:
 python -m pipeline.base          # Pull and process TBA data
 python -m pipeline.montecarlo    # Run tournament simulation
 python -m pipeline.analysts      # Generate AI scouting reports
+python -m pipeline.season_data   # Build the 2022-2026 match training table
 python -m pipeline.export        # Bundle all output into data/processed/dashboard.json
 python -m http.server 8000       # Then open localhost:8000/web/
 ```
