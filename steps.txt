@@ -1,0 +1,4 @@
+What's next?
+Necesitamos hacer una regresion lineal para los datos de la simulación Monte Carlo
+Organizar los datos de entrada para la red neuronal
+ya dsps vemos qpd
